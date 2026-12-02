@@ -2,16 +2,22 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceActionRequest, WorkspaceBrowserProps } from '../contract/slots.ts'
 import css from './WorkspaceBrowser.module.css'
 
-type Props = Pick<WorkspaceBrowserProps, 'renameWorkspace' | 'deleteWorkspace' | 'settleWorkspaceAction' | 't'> & {
-  request: WorkspaceActionRequest
-  workspaces: readonly WorkspaceView[]
-}
+type Props = Pick<WorkspaceBrowserProps,
+  'renameWorkspace' | 'deleteWorkspace' | 'archiveWorkspaceSessions' | 'settleWorkspaceAction' | 't'> & {
+    request: WorkspaceActionRequest
+    workspaces: readonly WorkspaceView[]
+    /** Registry-global archive set: archived members already left the batch. */
+    archivedSessionIds: readonly SessionId[]
+  }
 
 /** @param props - captured request, current Workspace list, and existing mutations. @returns the active dialog. */
-export function WorkspaceDialogs({ request, workspaces, renameWorkspace, deleteWorkspace, settleWorkspaceAction, t }: Props) {
+export function WorkspaceDialogs({
+  request, workspaces, archivedSessionIds, renameWorkspace, deleteWorkspace, archiveWorkspaceSessions, settleWorkspaceAction, t,
+}: Props) {
   const composingRef = useRef(false)
   const renameTarget = request.action === 'rename' ? request : null
   const [renameDraft, setRenameDraft] = useState(request.displayTitle)
@@ -76,6 +82,34 @@ export function WorkspaceDialogs({ request, workspaces, renameWorkspace, deleteW
     })
   }
 
+  const archiveAllTarget = request.action === 'archiveAll' ? request : null
+  // The batch counts what the operator sees leaving the list: members still
+  // unarchived now. The service re-reads both sets when it runs.
+  const archiveAllCount = archiveAllTarget === null ? 0 : (workspaces
+    .find(workspace => workspace.workspaceId === archiveAllTarget.workspaceId)?.sessionIds ?? [])
+    .filter(sessionId => !archivedSessionIds.includes(sessionId)).length
+  const archiveAllPlural = archiveAllCount === 1 ? 'one' : 'other'
+  const [archivingAll, setArchivingAll] = useState(false)
+  const [archiveAllError, setArchiveAllError] = useState<string | null>(null)
+  const closeArchiveAll = () => {
+    if (archivingAll) return
+    settleWorkspaceAction()
+    setArchiveAllError(null)
+  }
+  const confirmArchiveAll = () => {
+    /* v8 ignore next -- the Modal is absent without a target and its button is disabled while archiving. */
+    if (archivingAll || archiveAllTarget === null) return
+    setArchivingAll(true)
+    setArchiveAllError(null)
+    archiveWorkspaceSessions(archiveAllTarget.workspaceId).then(() => {
+      setArchivingAll(false)
+      settleWorkspaceAction()
+    }).catch((reason: unknown) => {
+      setArchivingAll(false)
+      setArchiveAllError(reason instanceof Error ? reason.message : String(reason))
+    })
+  }
+
   return <>
     <Modal
       open={renameTarget !== null}
@@ -136,6 +170,33 @@ export function WorkspaceDialogs({ request, workspaces, renameWorkspace, deleteW
     >
       {deleting && <div className={css.deleteStatus} role="status">{t('delete.pending')}</div>}
       {deleteError !== null && <div className={css.renameError} role="alert">{deleteError}</div>}
+    </Modal>
+
+    <Modal
+      open={archiveAllTarget !== null}
+      onClose={closeArchiveAll}
+      closeLabel={t('close')}
+      title={t('archive.all.title')}
+      {...archiveAllTarget === null
+        ? {}
+        : { description: t('archive.all.desc', { name: archiveAllTarget.displayTitle }) }}
+      footer={(
+        <>
+          <Button variant="outline" disabled={archivingAll} onClick={closeArchiveAll}>{t('cancel')}</Button>
+          <Button
+            variant="outline"
+            className={css.deleteAction}
+            disabled={archivingAll || archiveAllCount === 0}
+            onClick={confirmArchiveAll}
+          >
+            {t('archive.all.action')}
+          </Button>
+        </>
+      )}
+    >
+      <p>{t(`archive.all.count.${archiveAllPlural}`, { n: archiveAllCount })}</p>
+      {archivingAll && <div className={css.deleteStatus} role="status">{t('archive.all.pending')}</div>}
+      {archiveAllError !== null && <div className={css.renameError} role="alert">{archiveAllError}</div>}
     </Modal>
   </>
 }

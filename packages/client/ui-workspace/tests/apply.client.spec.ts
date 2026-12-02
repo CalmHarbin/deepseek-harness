@@ -1043,6 +1043,39 @@ it('falls back to the ordinary notice when a follow-up notice provider fails', a
   warning.mockRestore()
 })
 
+it('offers archiving every Session only while the Workspace lists an archivable member', async () => {
+  const b = await bench()
+  b.setWorkspaces(workspaceState([workspace('alpha', [sid('one'), sid('two')])], [sid('two')]))
+  declare(b.slots, 'sidebar.workspaces')
+  const fiber = b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 }))
+  await fiber.await()
+  const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+  const target = { kind: 'workspace' as const, value: { workspaceId: 'alpha' as WorkspaceId, path: '/projects/alpha', displayTitle: 'Alpha' } }
+
+  const menu = b.ctx.contextMenus.resolve(target)
+  await menu.ready
+  expect(menu.source.getSnapshot().map(item => item.id)).toEqual([
+    'workspace.rename/rename', 'workspace.archive-all-sessions/archive-all-sessions', 'workspace.delete/delete',
+  ])
+  menu.select('workspace.archive-all-sessions/archive-all-sessions')
+  expect(browser.hooks.workspaceActionRequest.getSnapshot()).toMatchObject({ action: 'archiveAll', workspaceId: 'alpha' })
+  browser.settleWorkspaceAction()
+
+  // Every member already archived leaves nothing for the batch.
+  b.setWorkspaces(workspaceState([workspace('alpha', [sid('one'), sid('two')])], [sid('one'), sid('two')]))
+  const archived = b.ctx.contextMenus.resolve(target)
+  await archived.ready
+  expect(archived.source.getSnapshot().map(item => item.id)).toEqual(['workspace.rename/rename', 'workspace.delete/delete'])
+
+  // Without the per-Session archive endpoint the batch is withdrawn too.
+  b.setWorkspaces(workspaceState([workspace('alpha', [sid('one')])]))
+  b.accessSource.mockReturnValue(createSnapshotStore(false))
+  const denied = b.ctx.contextMenus.resolve(target)
+  await denied.ready
+  expect(denied.source.getSnapshot()).toEqual([])
+  await fiber.dispose()
+})
+
 it('captures Workspace menu requests, rechecks mutable access, and withdraws registrations on unload', async () => {
   const b = await bench()
   b.setWorkspaces(workspaceState([workspace('alpha', [])]))

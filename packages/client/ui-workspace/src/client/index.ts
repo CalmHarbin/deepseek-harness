@@ -25,7 +25,7 @@ import type { WorkspaceNavigationConfig } from '../types.ts'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ISessions, SessionForkError } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
-  IWorkspaces, SessionActivity, WorkspaceArchiveError, WorkspaceId, WorkspaceSnapshot,
+  IWorkspaces, WorkspaceId, WorkspaceSnapshot,
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-access/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -51,7 +51,7 @@ import {
   type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
 } from './contract/slots.ts'
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './shortcuts.ts'
-import { UiWorkspaceService } from './navigation.ts'
+import { activeSessionRefusal, UiWorkspaceService } from './navigation.ts'
 import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
@@ -322,9 +322,13 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     dismissToast: () => { rowToast.set(null) },
   })
   const workspaceActionRequest = createSnapshotStore<WorkspaceActionRequest | null>(null)
-  const requestWorkspaceAction = (workspaceId: WorkspaceId, displayTitle: string, action: 'rename' | 'delete'): void => {
+  const requestWorkspaceAction = (workspaceId: WorkspaceId, displayTitle: string, action: WorkspaceActionRequest['action']): void => {
     const workspace = workspaces.list.getSnapshot().items.find(row => row.workspaceId === workspaceId)
-    if (workspace === undefined || !ctx.remoteAccess.source('workspace', workspaceId, `workspace/${action}`).getSnapshot()) return
+    if (workspace === undefined) return
+    // Archiving every member rides the per-Session endpoints the menu entry
+    // already resolved; rename and delete are Workspace endpoints of their own.
+    if (action !== 'archiveAll'
+      && !ctx.remoteAccess.source('workspace', workspaceId, `workspace/${action}`).getSnapshot()) return
     workspaceActionRequest.set({ action, workspaceId, displayTitle, storedTitle: workspace.title })
   }
   ctx.slots.inject('contextMenu.icon', function* () {
@@ -347,6 +351,24 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       ? [{ id: 'delete', label: ctx.locale.bind(NS)('delete.workspace'), icon: { key: 'workspace.delete' }, danger: true, separatorBefore: true,
         run: () => { requestWorkspaceAction(workspaceId, displayTitle, 'delete') } }] : [],
   }), 'workspace: delete menu action')
+  // Members the operator may archive right now. The batch is offered only
+  // while it names at least one; archived members carry no archive endpoint.
+  const archivableSessionIds = (workspaceId: WorkspaceId): readonly SessionId[] => {
+    const snapshot = workspaces.list.getSnapshot()
+    const workspace = snapshot.items.find(item => item.workspaceId === workspaceId)
+    if (workspace === undefined) return []
+    return workspace.sessionIds.filter(sessionId => !snapshot.archivedSessionIds.includes(sessionId)
+      && ctx.remoteAccess.source('session', sessionId, 'workspace/archiveSession').getSnapshot())
+  }
+  ctx.effect(() => ctx.contextMenus.register({
+    id: 'workspace.archive-all-sessions', target: 'workspace', order: 250,
+    observe: ({ workspaceId }) => [workspaces.list, ctx.locale, ...archivableSessionIds(workspaceId)
+      .map(sessionId => ctx.remoteAccess.source('session', sessionId, 'workspace/archiveSession'))],
+    resolve: ({ workspaceId, displayTitle }) => archivableSessionIds(workspaceId).length === 0 ? [] : [{
+      id: 'archive-all-sessions', label: ctx.locale.bind(NS)('menu.archiveAllSessions'), icon: { key: 'workspace.archive' },
+      run: () => { requestWorkspaceAction(workspaceId, displayTitle, 'archiveAll') },
+    }],
+  }), 'workspace: archive all sessions menu action')
   const browserInjected = (): WorkspaceBrowserInjected => ({
     settleWorkspaceAction: () => { workspaceActionRequest.set(null) },
     // Explicit group actions keep their target; unscoped New Session inherits
@@ -359,6 +381,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     notifyArchivedNotOpenable: () => { notify({ kind: 'archivedNotOpenable' }) },
     renameWorkspace: async (workspaceId, title) => { await workspaces.rename(workspaceId, title) },
     deleteWorkspace: async (workspaceId) => { await workspaces.delete(workspaceId) },
+    archiveWorkspaceSessions: async (workspaceId) => { await uiWorkspace.archiveWorkspaceSessions(workspaceId) },
     insertWorkspaceBefore: async (workspaceId, beforeWorkspaceId) => {
       await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
     },
@@ -439,15 +462,4 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     inject: pickerInjected(factoryFlowSource),
     locale: NS,
   }, WorkspacePickerFactory)
-}
-
-/**
- * The activity a Host `workspace/session-active` refusal reported, or nothing
- * for any other failure. The class identity check goes by name: client plugin
- * bundles do not share error-class identity.
- */
-function activeSessionRefusal(reason: unknown): readonly SessionActivity[] | undefined {
-  if (!(reason instanceof Error) || reason.name !== 'WorkspaceArchiveError') return undefined
-  const { rpcError } = reason as WorkspaceArchiveError
-  return rpcError.code === 'workspace/session-active' ? rpcError.details.activity : undefined
 }

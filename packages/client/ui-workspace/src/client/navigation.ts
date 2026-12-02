@@ -17,7 +17,7 @@ import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-c
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type {
-  IWorkspaces, WorkspaceId, WorkspaceSnapshot, WorkspaceView,
+  IWorkspaces, SessionActivity, WorkspaceArchiveError, WorkspaceId, WorkspaceSnapshot, WorkspaceView,
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -97,6 +97,15 @@ export interface UiWorkspace {
    * @param options - `stopActivity` asks the Host to stop the Session's running work instead of refusing.
    */
   archiveSession(sessionId: SessionId, options?: { readonly stopActivity?: boolean }): Promise<void>
+  /**
+   * Archive every Session the Workspace lists, already archived members left
+   * as they are. A Session whose running work refuses a quiet archive stops
+   * that work first — the same hop the single-Session confirmation performs
+   * once the operator agrees, which the Workspace-level confirmation collects.
+   * Archived Sessions stay recoverable through the archived filter.
+   * @param workspaceId - Workspace whose Sessions are archived.
+   */
+  archiveWorkspaceSessions(workspaceId: WorkspaceId): Promise<void>
   /**
    * Unarchive a Session, restoring it to its recorded Workspace position.
    * @param sessionId - Session to unarchive.
@@ -413,6 +422,28 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     if (this.mainReference?.sessionId === sessionId) this.clearMain()
   }
 
+  async archiveWorkspaceSessions(workspaceId: WorkspaceId): Promise<void> {
+    // The member set is captured once: a Session that arrives mid-run is not
+    // part of the batch the operator confirmed, and a quiet archive returns the
+    // archive set itself, so members already archived are left alone.
+    const { items, archivedSessionIds } = this.workspaces.list.getSnapshot()
+    const workspace = items.find(item => item.workspaceId === workspaceId)
+    if (workspace === undefined) throw new Error(`workspace archive: unknown Workspace ${workspaceId}`)
+    const archived = new Set<SessionId>(archivedSessionIds)
+    for (const sessionId of workspace.sessionIds) {
+      if (archived.has(sessionId)) continue
+      try {
+        await this.archiveSession(sessionId)
+      } catch (reason) {
+        // Refused running work is the expected failure: the batch asked for
+        // every member, so stop that work the way the single-Session
+        // confirmation does once agreed. Anything else is a real failure.
+        if (activeSessionRefusal(reason) === undefined) throw reason
+        await this.archiveSession(sessionId, { stopActivity: true })
+      }
+    }
+  }
+
   async unarchiveSession(sessionId: SessionId): Promise<void> {
     await this.workspaces.unarchiveSession(sessionId)
   }
@@ -625,6 +656,17 @@ function recentWorkspace(
     }
   }
   return selected
+}
+
+/**
+ * Read the running work a Host archive refusal names.
+ * @param reason - rejection from `archiveSession`, of any kind.
+ * @returns the activity the Host reports, or undefined when the refusal is not about running work.
+ */
+export function activeSessionRefusal(reason: unknown): readonly SessionActivity[] | undefined {
+  if (!(reason instanceof Error) || reason.name !== 'WorkspaceArchiveError') return undefined
+  const { rpcError } = reason as WorkspaceArchiveError
+  return rpcError.code === 'workspace/session-active' ? rpcError.details.activity : undefined
 }
 
 export { UiWorkspaceService }

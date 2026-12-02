@@ -151,6 +151,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     notifyArchivedNotOpenable: vi.fn(),
     renameWorkspace: vi.fn(async () => {}),
     deleteWorkspace: vi.fn(async () => {}),
+    archiveWorkspaceSessions: vi.fn(async () => {}),
     unarchiveSession: vi.fn(async () => {}),
     insertWorkspaceBefore: vi.fn(async () => {}),
     createWorkspace: vi.fn(async () => workspace('created', [])),
@@ -162,7 +163,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     ...overrides,
   }
   const view = render(<WorkspaceBrowser {...props} />)
-  return { view, props, store, controls, openDialog: (workspaceId: WorkspaceId, displayTitle: string, action: 'rename' | 'delete') => {
+  return { view, props, store, controls, openDialog: (workspaceId: WorkspaceId, displayTitle: string, action: WorkspaceActionRequest['action']) => {
     const storedTitle = props.useWorkspaces(state => state.items.find(row => row.workspaceId === workspaceId)?.title ?? displayTitle)
     act(() => { request.set({ action, workspaceId, displayTitle, storedTitle }) })
   } }
@@ -2582,6 +2583,79 @@ describe('WorkspaceBrowser', () => {
     expect(screen.queryByRole('alert')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('confirms archiving every Session of a Workspace, counting only unarchived members', async () => {
+    let resolveArchive!: () => void
+    const archiveWorkspaceSessions = vi.fn(() => new Promise<void>((resolve) => { resolveArchive = resolve }))
+    const browser = mount({
+      useWorkspaces: hook(workspaceState(
+        [workspace('alpha', ['one', 'two', 'done'], 'Alpha')], [sid('done')],
+      )),
+      archiveWorkspaceSessions,
+    })
+    browser.openDialog(wid('alpha'), 'Alpha', 'archiveAll')
+    const dialog = screen.getByRole('dialog', { name: '归档全部会话？' })
+    expect(dialog.textContent).toContain('“Alpha”中的全部会话都将被归档')
+    expect(dialog.textContent).toContain('将归档 2 个会话。')
+
+    const confirm = screen.getByRole<HTMLButtonElement>('button', { name: '归档全部会话' })
+    fireEvent.click(confirm)
+    fireEvent.click(confirm)
+    expect(archiveWorkspaceSessions).toHaveBeenCalledOnce()
+    expect(archiveWorkspaceSessions).toHaveBeenCalledWith(wid('alpha'))
+    expect(confirm.disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '取消' }).disabled).toBe(true)
+    expect(screen.getByRole('status').textContent).toBe('正在归档…')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    expect(screen.getByRole('dialog', { name: '归档全部会话？' })).toBeTruthy()
+    await act(async () => { resolveArchive() })
+    expect(screen.queryByRole('dialog', { name: '归档全部会话？' })).toBeNull()
+  })
+
+  it('keeps the archive-all dialog open on failure and cancels without archiving', async () => {
+    const archiveWorkspaceSessions = vi.fn()
+      .mockRejectedValueOnce(new Error('archive unavailable'))
+      .mockRejectedValueOnce('denied')
+    const browser = mount({
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one'], 'Alpha')])),
+      archiveWorkspaceSessions,
+    })
+    browser.openDialog(wid('alpha'), 'Alpha', 'archiveAll')
+    expect(screen.getByRole('dialog', { name: '归档全部会话？' }).textContent).toContain('将归档 1 个会话。')
+    fireEvent.click(screen.getByRole('button', { name: '归档全部会话' }))
+    await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('archive unavailable') })
+    expect(screen.getByRole('dialog', { name: '归档全部会话？' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '归档全部会话' }))
+    await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('denied') })
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('dialog', { name: '归档全部会话？' })).toBeNull()
+  })
+
+  it('Cancel, Escape, and Close dismiss archiving every Session without calling the action', () => {
+    const archiveWorkspaceSessions = vi.fn(async () => {})
+    const browser = mount({
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one'], 'Alpha')])),
+      archiveWorkspaceSessions,
+    })
+    const open = () => { browser.openDialog(wid('alpha'), 'Alpha', 'archiveAll') }
+    open()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    open()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    open()
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    expect(archiveWorkspaceSessions).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: '归档全部会话？' })).toBeNull()
+  })
+
+  it('disables archiving every Session for a Workspace the list no longer carries', () => {
+    const browser = mount({ useWorkspaces: hook(workspaceState([workspace('alpha', ['one'], 'Alpha')])) })
+    browser.openDialog(wid('gone'), 'Gone', 'archiveAll')
+    const dialog = screen.getByRole('dialog', { name: '归档全部会话？' })
+    expect(dialog.textContent).toContain('将归档 0 个会话。')
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '归档全部会话' }).disabled).toBe(true)
   })
 
   it('reports non-Error rename failures as text', async () => {

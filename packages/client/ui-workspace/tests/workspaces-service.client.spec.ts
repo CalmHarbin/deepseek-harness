@@ -181,6 +181,8 @@ class FakeWorkspaces implements IWorkspaces {
   readonly initializeDefault = vi.fn<IWorkspaces['initializeDefault']>(async () => undefined)
   readonly list: MutableSource<WorkspaceSnapshot>
   readonly archiveCalls: SessionId[] = []
+  /** `stopActivity` each archive call carried, in call order. */
+  readonly archiveStops: boolean[] = []
   readonly unarchiveCalls: SessionId[] = []
   onArchive: IWorkspaces['archiveSession'] = async (sessionId) => {
     this.list.update(state => ({
@@ -214,9 +216,10 @@ class FakeWorkspaces implements IWorkspaces {
     this.list = new MutableSource(initial)
   }
 
-  archiveSession(sessionId: SessionId): Promise<void> {
+  archiveSession(sessionId: SessionId, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
     this.archiveCalls.push(sessionId)
-    return this.onArchive(sessionId)
+    this.archiveStops.push(options.stopActivity === true)
+    return this.onArchive(sessionId, options)
   }
 
   unarchiveSession(sessionId: SessionId): Promise<void> {
@@ -1752,6 +1755,46 @@ describe('UiWorkspaceService', () => {
     b.workspaces.onArchive = () => Promise.reject(new Error('archive rejected'))
     await expect(b.uiWorkspace.archiveSession(idle)).rejects.toThrow('archive rejected')
     expect(b.workspaces.archiveCalls).toEqual([idle, idle])
+  })
+
+  it('archives every unarchived member of one Workspace and stops the work that refuses', async () => {
+    const idle = sid('idle')
+    const busy = sid('busy')
+    const done = sid('done')
+    const b = bench({ workspaces: workspaceState([workspace('alpha', [done, idle, busy])], [done]) })
+    b.workspaces.onArchive = async (sessionId, options) => {
+      if (sessionId === busy && options?.stopActivity !== true) {
+        throw Object.assign(new Error('session active'), {
+          name: 'WorkspaceArchiveError',
+          rpcError: { code: 'workspace/session-active', message: 'session active', details: { sessionId, activity: [] } },
+        })
+      }
+      b.workspaces.list.update(state => ({ ...state, archivedSessionIds: [...state.archivedSessionIds, sessionId] }))
+    }
+
+    await b.uiWorkspace.archiveWorkspaceSessions(wid('alpha'))
+
+    // The already archived member keeps its place; the running one is asked a
+    // second time with the stop the batch implies.
+    expect(b.workspaces.archiveCalls).toEqual([idle, busy, busy])
+    expect(b.workspaces.archiveStops).toEqual([false, false, true])
+  })
+
+  it('reports an unknown Workspace and preserves a failure the batch cannot explain', async () => {
+    const b = bench()
+    await expect(b.uiWorkspace.archiveWorkspaceSessions(wid('missing'))).rejects.toThrow('unknown Workspace')
+
+    b.workspaces.list.set(workspaceState([workspace('alpha', [sid('one')])]))
+    b.workspaces.onArchive = () => Promise.reject(new Error('archive rejected'))
+    await expect(b.uiWorkspace.archiveWorkspaceSessions(wid('alpha'))).rejects.toThrow('archive rejected')
+
+    // A structured archive failure about anything but running work is not the
+    // stop-and-retry case.
+    b.workspaces.onArchive = () => Promise.reject(Object.assign(new Error('unknown session'), {
+      name: 'WorkspaceArchiveError',
+      rpcError: { code: 'workspace/unknown-session', message: 'unknown session', details: {} },
+    }))
+    await expect(b.uiWorkspace.archiveWorkspaceSessions(wid('alpha'))).rejects.toThrow('unknown session')
   })
 
   it('forwards unarchive commands and preserves failures', async () => {

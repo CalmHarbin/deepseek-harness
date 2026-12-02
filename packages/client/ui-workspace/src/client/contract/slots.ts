@@ -64,9 +64,9 @@ declare module '@deepseek-ai/dsh-client-ui-context-menu/client' {
   }
 }
 
-/** One request for the existing Workspace rename or delete dialog. */
+/** One request for the existing Workspace dialog: rename, delete, or archive-every-Session. */
 export type WorkspaceActionRequest = {
-  readonly action: 'rename' | 'delete'
+  readonly action: 'rename' | 'delete' | 'archiveAll'
   readonly workspaceId: WorkspaceId
   readonly displayTitle: string
   readonly storedTitle: string
@@ -279,6 +279,12 @@ export type DirectoryPickingHooks = PropsHooks<DirectoryPickingInjected['hooks']
 export type WorkspaceBrowserInjected = {
   /** Dismiss the settled Workspace dialog. */
   settleWorkspaceAction: () => void
+  /**
+   * Archive every Session the Workspace lists, stopping the running work of
+   * the members that refuse a quiet archive. The shared dialog confirms first.
+   * @param workspaceId - Workspace whose Sessions are archived.
+   */
+  archiveWorkspaceSessions: (workspaceId: WorkspaceId) => Promise<void>
   hooks: DirectoryPickingInjected['hooks'] & {
     workspaceActionRequest: HostObservable<WorkspaceActionRequest | null>
     /** Instance id of the element that opened the shared context menu. */
